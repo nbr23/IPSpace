@@ -469,6 +469,7 @@
         const vpcBarElement = document.getElementById('vpcBar');
         const vpcInfoAreaElement = document.getElementById('vpcInfoArea');
         const infoArea = document.getElementById('infoArea');
+        const maxGeneratedSubnets = 256;
 
         let currentVpcRange = null;
         let currentSubnetRanges = [];
@@ -592,9 +593,13 @@
             };
         }
 
+        function getMaxSplitPrefix(prefix) {
+            return Math.min(32, prefix + Math.log2(maxGeneratedSubnets));
+        }
+
         function splitSubnet(range, targetPrefix) {
-            if (!range) return null;
-            if (targetPrefix <= range.prefix || targetPrefix > 32) return null;
+            if (!range || !Number.isInteger(targetPrefix)) return null;
+            if (targetPrefix <= range.prefix || targetPrefix > getMaxSplitPrefix(range.prefix)) return null;
             const blockSize = Math.pow(2, 32 - targetPrefix);
             const cidrs = [];
             for (let addr = range.start; addr <= range.end; addr += blockSize) {
@@ -603,17 +608,24 @@
             return cidrs;
         }
 
-        function fitSubnetsInGap(gapStartLong, gapEndLong, count, prefix) {
-            if (!Number.isInteger(count) || count < 1) return null;
+        function getFitSubnetBounds(gapStartLong, gapEndLong, count, prefix) {
+            if (!Number.isInteger(count) || count < 1 || count > maxGeneratedSubnets) return null;
             if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null;
             const blockSize = Math.pow(2, 32 - prefix);
-            const firstAligned = Math.ceil(gapStartLong / blockSize) * blockSize;
-            const lastEnd = firstAligned + (count * blockSize) - 1;
+            const firstStart = Math.ceil(gapStartLong / blockSize) * blockSize;
+            const lastStart = firstStart + (count - 1) * blockSize;
+            const lastEnd = lastStart + blockSize - 1;
             if (lastEnd > gapEndLong) return null;
             if (lastEnd > 0xFFFFFFFF) return null;
+            return { firstStart, lastStart, blockSize };
+        }
+
+        function fitSubnetsInGap(gapStartLong, gapEndLong, count, prefix) {
+            const bounds = getFitSubnetBounds(gapStartLong, gapEndLong, count, prefix);
+            if (!bounds) return null;
             const cidrs = [];
-            for (let i = 0; i < count; i++) {
-                cidrs.push(`${longToIp(firstAligned + i * blockSize)}/${prefix}`);
+            for (let addr = bounds.firstStart; addr <= bounds.lastStart; addr += bounds.blockSize) {
+                cidrs.push(`${longToIp(addr)}/${prefix}`);
             }
             return cidrs;
         }
@@ -1021,10 +1033,11 @@
         function showSplitTargetForm(subnet) {
             const actionsDiv = infoArea.querySelector('.subnet-actions');
             if (!actionsDiv) return;
+            const maxPrefix = getMaxSplitPrefix(subnet.prefix);
             const defaultPrefix = Math.min(32, subnet.prefix + 2);
             actionsDiv.outerHTML = `<div class="split-target-form">`
                 + `<label for="splitTargetPrefix">Split into /</label>`
-                + `<input type="number" id="splitTargetPrefix" min="${subnet.prefix + 1}" max="32" value="${defaultPrefix}">`
+                + `<input type="number" id="splitTargetPrefix" min="${subnet.prefix + 1}" max="${maxPrefix}" value="${defaultPrefix}" required>`
                 + `<button class="subnet-action-btn split-apply-btn">Apply</button>`
                 + `<button class="subnet-action-btn split-cancel-btn">Cancel</button>`
                 + `</div>`;
@@ -1032,9 +1045,8 @@
             const applyBtn = infoArea.querySelector('.split-apply-btn');
             const cancelBtn = infoArea.querySelector('.split-cancel-btn');
             const apply = () => {
-                const target = parseInt(input.value, 10);
-                if (Number.isInteger(target) && target > subnet.prefix && target <= 32) {
-                    handleSplitSubnet(subnet.cidr, target);
+                if (input.reportValidity()) {
+                    handleSplitSubnet(subnet.cidr, input.valueAsNumber);
                 }
             };
             applyBtn.addEventListener('click', apply);
@@ -1083,7 +1095,7 @@
             const defaultPrefix = Math.min(32, Math.max(0, suggestedPrefix + 2));
             return `<div class="fit-subnets-form">`
                 + `<label for="fitCount">Fit</label>`
-                + `<input type="number" id="fitCount" min="1" value="4">`
+                + `<input type="number" id="fitCount" min="1" max="${maxGeneratedSubnets}" value="4">`
                 + `<label for="fitPrefix">subnets of /</label>`
                 + `<input type="number" id="fitPrefix" min="0" max="32" value="${defaultPrefix}">`
                 + `<button class="subnet-action-btn fit-apply-btn">Fit</button>`
@@ -1104,32 +1116,30 @@
                     applyBtn.disabled = true;
                     return;
                 }
-                const count = parseInt(countInput.value, 10);
-                const prefix = parseInt(prefixInput.value, 10);
-                if (!Number.isInteger(count) || count < 1 || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
-                    statusEl.textContent = 'Enter a positive count and a prefix between 0 and 32.';
+                const count = countInput.valueAsNumber;
+                const prefix = prefixInput.valueAsNumber;
+                if (!Number.isInteger(count) || count < 1 || count > maxGeneratedSubnets || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+                    statusEl.textContent = `Enter a whole-number count from 1 to ${maxGeneratedSubnets} and a whole-number prefix from 0 to 32.`;
                     statusEl.classList.add('error');
                     applyBtn.disabled = true;
                     return;
                 }
-                const cidrs = fitSubnetsInGap(lastClickedGap.start, lastClickedGap.end, count, prefix);
-                if (!cidrs) {
+                const bounds = getFitSubnetBounds(lastClickedGap.start, lastClickedGap.end, count, prefix);
+                if (!bounds) {
                     statusEl.textContent = `Won't fit ${count} × /${prefix} in this gap.`;
                     statusEl.classList.add('error');
                     applyBtn.disabled = true;
                     return;
                 }
                 statusEl.classList.remove('error');
-                statusEl.textContent = `Fits: first ${cidrs[0]}, last ${cidrs[cidrs.length - 1]}.`;
+                statusEl.textContent = `Fits: first ${longToIp(bounds.firstStart)}/${prefix}, last ${longToIp(bounds.lastStart)}/${prefix}.`;
                 applyBtn.disabled = false;
             };
 
             countInput.addEventListener('input', update);
             prefixInput.addEventListener('input', update);
             applyBtn.addEventListener('click', () => {
-                const count = parseInt(countInput.value, 10);
-                const prefix = parseInt(prefixInput.value, 10);
-                handleFitSubnets(count, prefix);
+                handleFitSubnets(countInput.valueAsNumber, prefixInput.valueAsNumber);
             });
             update();
         }
