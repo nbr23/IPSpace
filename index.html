@@ -150,6 +150,15 @@
             cursor: crosshair;
         }
 
+        #vpcBar.plan-pending {
+            opacity: 0.6;
+            cursor: default;
+        }
+
+        #vpcBar.plan-pending .subnetBar {
+            pointer-events: none;
+        }
+
         .subnetBar {
             height: 100%;
             background-color: #2563eb;
@@ -364,6 +373,12 @@
             text-decoration: none;
         }
 
+        #vpcInfoArea.plan-pending .cidr-nav-link {
+            color: inherit;
+            cursor: default;
+            text-decoration: none;
+        }
+
 
         .github-ribbon {
             position: absolute;
@@ -478,7 +493,7 @@
         let currentVpcRange = null;
         let currentSubnetRanges = [];
         let lastSuggestedCidr = null;
-        let debounceTimer;
+        let submittedInputs = { vpc: '', subnets: '' };
         let previewElement = null;
         let selectedSubnetCidr = null;
         let lastFaultyInputs = [];
@@ -741,6 +756,27 @@
             previewElement = null;
         }
 
+        function clearMapSelection() {
+            clearPreview();
+            selectedSubnetCidr = null;
+            lastClickedGap = null;
+            lastSuggestedCidr = null;
+        }
+
+        function setPlanPending(pending) {
+            submittedInputs = pending ? null : { vpc: vpcCidrInput.value, subnets: subnetCidrsInput.value };
+            vpcBarElement.classList.toggle('plan-pending', pending);
+            vpcInfoAreaElement.classList.toggle('plan-pending', pending);
+        }
+
+        function ensureCurrentPlan() {
+            if (submittedInputs && submittedInputs.vpc === vpcCidrInput.value && submittedInputs.subnets === subnetCidrsInput.value) {
+                return true;
+            }
+            handleFormInputChange();
+            return false;
+        }
+
         function showSubnetPreview(subnet) {
             clearPreview();
             if (!currentVpcRange || !subnet) return;
@@ -768,8 +804,12 @@
         function renderSubnets() {
             vpcBarElement.innerHTML = '';
             clearPreview();
-            if (!currentVpcRange) return;
+            if (!currentVpcRange) {
+                vpcBarElement.title = 'VPC Total Space';
+                return;
+            }
             const vpcTotalSize = currentVpcRange.size;
+            vpcBarElement.title = `VPC: ${currentVpcRange.cidr} (Size: ${vpcTotalSize.toLocaleString()} IPs)`;
             if (vpcTotalSize === 0) return;
             currentSubnetRanges.forEach((subnet, idx) => {
                 const subnetDiv = document.createElement('div');
@@ -802,13 +842,15 @@
             });
         }
 
-        function triggerVisualizationProcessing(source = "form_submit", updateUrl = true) {
+        function triggerVisualizationProcessing(updateUrl = true) {
+            setPlanPending(false);
             infoArea.innerHTML = 'Processing...';
             infoArea.className = 'info-panel';
             vpcCidrInput.classList.remove('input-error');
             subnetCidrsInput.classList.remove('input-error');
-            clearPreview();
-            selectedSubnetCidr = null;
+            clearMapSelection();
+            currentSubnetRanges = [];
+            lastFaultyInputs = [];
 
             const vpcCidrStr = vpcCidrInput.value.trim();
             currentVpcRange = cidrToRange(vpcCidrStr);
@@ -819,11 +861,11 @@
                 infoArea.classList.add('error');
                 vpcInfoAreaElement.innerHTML = 'VPC CIDR is invalid or not provided.';
                 renderSubnets();
-                if (updateUrl) updateURLFromForm();
+                if (updateUrl) updateURLFromPlan(null, []);
                 return;
             }
             const subnetCidrLines = subnetCidrsInput.value.trim().split('\n');
-            currentSubnetRanges = [];
+            const subnetsInInputOrder = [];
             const faultyInputs = [];
             let hasInvalidFormat = false;
             let hasOutsideVpc = false;
@@ -842,14 +884,14 @@
                     faultyInputs.push(subnetCidrStr);
                     continue;
                 }
-                currentSubnetRanges.push(subnetRange);
+                subnetsInInputOrder.push(subnetRange);
             }
             lastFaultyInputs = faultyInputs;
             if (faultyInputs.length > 0) subnetCidrsInput.classList.add('input-error');
             const subnetErrors = [];
             if (hasInvalidFormat) subnetErrors.push('Invalid subnet CIDR format.');
             if (hasOutsideVpc) subnetErrors.push('Subnet outside VPC range.');
-            currentSubnetRanges.sort((a, b) => a.start - b.start);
+            currentSubnetRanges = [...subnetsInInputOrder].sort((a, b) => a.start - b.start);
 
             const overlapMessages = [];
             for (let i = 0; i < currentSubnetRanges.length; i++) {
@@ -859,7 +901,6 @@
                 }
             }
             vpcInfoAreaElement.innerHTML = generateCidrDetailsHtml(currentVpcRange, "VPC") + "\n" + getVpcAllocationHtml(overlapMessages);
-            vpcBarElement.title = `VPC: ${currentVpcRange.cidr} (Size: ${currentVpcRange.size.toLocaleString()} IPs)`;
             renderSubnets();
 
             const mainInfoMessage = 'Visualization updated. Click on empty space for suggestions or a subnet for its details.';
@@ -886,26 +927,27 @@
                     }
                 });
             }
-            if (updateUrl) updateURLFromForm();
+            if (updateUrl) updateURLFromPlan(currentVpcRange, subnetsInInputOrder);
         }
 
         function handleCleanupFaultyInputs() {
-            if (!lastFaultyInputs.length) return;
+            if (!ensureCurrentPlan() || !lastFaultyInputs.length) return;
             const faulty = new Set(lastFaultyInputs);
             const cleaned = subnetCidrsInput.value
                 .split('\n')
                 .filter(line => !faulty.has(line.trim()))
                 .join('\n');
             subnetCidrsInput.value = cleaned;
-            triggerVisualizationProcessing("cleanup");
+            triggerVisualizationProcessing();
         }
 
         ipForm.addEventListener('submit', function (event) {
             event.preventDefault();
-            triggerVisualizationProcessing("form_submit");
+            triggerVisualizationProcessing();
         });
 
         vpcBarElement.addEventListener('click', function (event) {
+            if (!ensureCurrentPlan()) return;
             if (!currentVpcRange) {
                 infoArea.innerHTML = 'Please visualize a VPC first.';
                 infoArea.classList.add('error');
@@ -1002,16 +1044,10 @@
         }
 
         function handleAddSuggestedSubnet() {
-            if (lastSuggestedCidr) {
-                const currentSubnetsText = subnetCidrsInput.value.trim();
-                if (currentSubnetsText) {
-                    subnetCidrsInput.value = currentSubnetsText + '\n' + lastSuggestedCidr;
-                } else {
-                    subnetCidrsInput.value = lastSuggestedCidr;
-                }
-                triggerVisualizationProcessing("add_subnet_button");
-                lastSuggestedCidr = null;
-            }
+            if (!ensureCurrentPlan() || !lastSuggestedCidr) return;
+            const currentSubnetsText = subnetCidrsInput.value.trim();
+            subnetCidrsInput.value = currentSubnetsText ? currentSubnetsText + '\n' + lastSuggestedCidr : lastSuggestedCidr;
+            triggerVisualizationProcessing();
         }
 
         function attachSubnetActionHandlers(subnet) {
@@ -1072,30 +1108,25 @@
         }
 
         function handleSplitSubnet(cidr, targetPrefix) {
-            const range = cidrToRange(cidr);
-            if (!range) return;
-            const newCidrs = splitSubnet(range, targetPrefix);
-            if (!newCidrs) return;
+            if (!ensureCurrentPlan()) return;
             const idx = findSubnetLineIndex(cidr);
+            if (idx < 0) return;
+            const newCidrs = splitSubnet(cidrToRange(cidr), targetPrefix);
+            if (!newCidrs) return;
             const lines = subnetCidrsInput.value.split('\n');
-            if (idx >= 0) {
-                lines.splice(idx, 1, ...newCidrs);
-            } else {
-                for (const c of newCidrs) lines.push(c);
-            }
+            lines.splice(idx, 1, ...newCidrs);
             subnetCidrsInput.value = lines.join('\n').replace(/\n+$/, '');
-            selectedSubnetCidr = null;
-            triggerVisualizationProcessing("split_subnet");
+            triggerVisualizationProcessing();
         }
 
         function handleRemoveSubnet(cidr) {
+            if (!ensureCurrentPlan()) return;
             const idx = findSubnetLineIndex(cidr);
             if (idx < 0) return;
             const lines = subnetCidrsInput.value.split('\n');
             lines.splice(idx, 1);
             subnetCidrsInput.value = lines.join('\n').replace(/\n+$/, '');
-            selectedSubnetCidr = null;
-            triggerVisualizationProcessing("remove_subnet");
+            triggerVisualizationProcessing();
         }
 
         function buildFitFormHtml(suggestedPrefix) {
@@ -1152,7 +1183,7 @@
         }
 
         function handleFitSubnets(count, prefix) {
-            if (!lastClickedGap) return;
+            if (!ensureCurrentPlan() || !lastClickedGap) return;
             const cidrs = fitSubnetsInGap(lastClickedGap.start, lastClickedGap.end, count, prefix);
             if (!cidrs) return;
             const currentSubnetsText = subnetCidrsInput.value.replace(/\n+$/, '');
@@ -1160,24 +1191,17 @@
                 ? currentSubnetsText + '\n' + cidrs.join('\n')
                 : cidrs.join('\n');
             subnetCidrsInput.value = newText;
-            lastClickedGap = null;
-            lastSuggestedCidr = null;
-            triggerVisualizationProcessing("fit_subnets");
+            triggerVisualizationProcessing();
         }
 
 
-        function updateURLFromForm() {
-            const vpcVal = vpcCidrInput.value.trim();
-            const subnetsVal = subnetCidrsInput.value.trim();
+        function updateURLFromPlan(vpc, subnets) {
             const params = new URLSearchParams();
 
-            if (vpcVal) {
-                params.set('vpc', vpcVal);
-            }
-            if (subnetsVal) {
-                const subnetArray = subnetsVal.split('\n').map(s => s.trim()).filter(s => s);
-                if (subnetArray.length > 0) {
-                    params.set('subnets', subnetArray.join(','));
+            if (vpc) {
+                params.set('vpc', vpc.originalInput);
+                if (subnets.length > 0) {
+                    params.set('subnets', subnets.map(subnet => subnet.originalInput).join(','));
                 }
             }
 
@@ -1199,13 +1223,14 @@
                 : '';
 
             if (vpcParam || subnetsParam) {
-                triggerVisualizationProcessing("url_params", false);
+                triggerVisualizationProcessing(false);
             } else {
                 currentVpcRange = null;
                 currentSubnetRanges = [];
-                selectedSubnetCidr = null;
-                vpcBarElement.innerHTML = '';
-                clearPreview();
+                lastFaultyInputs = [];
+                setPlanPending(false);
+                clearMapSelection();
+                renderSubnets();
                 vpcCidrInput.classList.remove('input-error');
                 subnetCidrsInput.classList.remove('input-error');
                 infoArea.className = 'info-panel';
@@ -1215,22 +1240,27 @@
         }
 
         function handleFormInputChange() {
-            clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(() => {
-                updateURLFromForm();
-            }, 750);
+            if (!submittedInputs) return;
+            setPlanPending(true);
+            clearMapSelection();
+            applySelectionToBars();
+            vpcCidrInput.classList.remove('input-error');
+            subnetCidrsInput.classList.remove('input-error');
+            infoArea.className = 'info-panel';
+            infoArea.textContent = 'Click Visualize to apply your edits.';
         }
 
         vpcCidrInput.addEventListener('input', handleFormInputChange);
         subnetCidrsInput.addEventListener('input', handleFormInputChange);
 
         vpcInfoAreaElement.addEventListener('click', function(event) {
+            if (!ensureCurrentPlan()) return;
             if (event.target.classList.contains('cidr-nav-link')) {
                 const newCidr = event.target.getAttribute('data-cidr');
                 if (newCidr) {
                     vpcCidrInput.value = newCidr;
                     subnetCidrsInput.value = '';
-                    triggerVisualizationProcessing("cidr_navigation");
+                    triggerVisualizationProcessing();
                 }
             }
         });
