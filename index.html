@@ -139,6 +139,7 @@
         }
 
         #vpcBar {
+            --subnet-min-width: 8px;
             width: 100%;
             height: 110px;
             background-color: #f1f5f9;
@@ -160,6 +161,7 @@
         }
 
         .subnetBar {
+            min-width: var(--subnet-min-width);
             height: 100%;
             background-color: #2563eb;
             opacity: 0.7;
@@ -174,7 +176,7 @@
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
-            cursor: help;
+            cursor: pointer;
             padding: 0 3px;
         }
 
@@ -271,6 +273,14 @@
             flex-wrap: wrap;
             gap: 8px;
             margin-top: 12px;
+        }
+
+        .overlapping-subnet-picker {
+            margin-top: 12px;
+        }
+
+        .overlapping-subnet-picker select {
+            max-width: 100%;
         }
 
         .subnet-action-btn {
@@ -495,7 +505,7 @@
         let lastSuggestedCidr = null;
         let submittedInputs = { vpc: '', subnets: '' };
         let previewElement = null;
-        let selectedSubnetCidr = null;
+        let selectedSubnetIndex = null;
         let lastFaultyInputs = [];
         let lastClickedGap = null;
 
@@ -649,17 +659,6 @@
             return cidrs;
         }
 
-        function findSubnetLineIndex(cidr) {
-            const lines = subnetCidrsInput.value.split('\n');
-            for (let i = 0; i < lines.length; i++) {
-                const trimmed = lines[i].trim();
-                if (!trimmed) continue;
-                const range = cidrToRange(trimmed);
-                if (range && range.cidr === cidr) return i;
-            }
-            return -1;
-        }
-
         function generateCidrDetailsHtml(rangeObject, type = "Subnet") {
             if (!rangeObject) return "";
             let usableIpsCount;
@@ -705,12 +704,12 @@
             if (type === "Subnet") {
                 const canSplit = rangeObject.prefix < 32;
                 const halveBtn = canSplit
-                    ? `<button class="subnet-action-btn split-half-btn" data-cidr="${rangeObject.cidr}">Split in half</button>`
+                    ? '<button class="subnet-action-btn split-half-btn">Split in half</button>'
                     : '';
                 const advancedBtn = canSplit
-                    ? `<button class="subnet-action-btn split-advanced-btn" data-cidr="${rangeObject.cidr}">Split into…</button>`
+                    ? '<button class="subnet-action-btn split-advanced-btn">Split into…</button>'
                     : '';
-                const removeBtn = `<button class="subnet-action-btn danger remove-subnet-btn" data-cidr="${rangeObject.cidr}">Remove</button>`;
+                const removeBtn = '<button class="subnet-action-btn danger remove-subnet-btn">Remove</button>';
                 actionsHtml = `<div class="subnet-actions">${halveBtn}${advancedBtn}${removeBtn}</div>`;
             }
             return `${addButtonHtml}<strong class="details-title">${type} Details (${label})</strong><dl>${rowsHtml}</dl>${actionsHtml}`;
@@ -758,7 +757,7 @@
 
         function clearMapSelection() {
             clearPreview();
-            selectedSubnetCidr = null;
+            selectedSubnetIndex = null;
             lastClickedGap = null;
             lastSuggestedCidr = null;
         }
@@ -815,14 +814,11 @@
                 const subnetDiv = document.createElement('div');
                 subnetDiv.className = 'subnetBar';
                 if (idx % 2 === 1) subnetDiv.classList.add('alt');
-                subnetDiv.dataset.cidr = subnet.cidr;
-                if (subnet.cidr === selectedSubnetCidr) {
-                    subnetDiv.classList.add('selected');
-                }
+                subnetDiv.dataset.subnetIndex = idx;
                 const offset = subnet.start - currentVpcRange.start;
-                const widthPercentage = Math.max(0.1, (subnet.size / vpcTotalSize) * 100);
+                const widthPercentage = (subnet.size / vpcTotalSize) * 100;
                 const leftPercentage = (offset / vpcTotalSize) * 100;
-                subnetDiv.style.left = `${leftPercentage}%`;
+                subnetDiv.style.left = `min(${leftPercentage}%, calc(100% - var(--subnet-min-width)))`;
                 subnetDiv.style.width = `${widthPercentage}%`;
                 subnetDiv.title = `Subnet: ${subnet.cidr}\nRange: ${longToIp(subnet.start)} - ${longToIp(subnet.end)}\nSize: ${subnet.size.toLocaleString()} IPs`;
                 const textNode = document.createTextNode(subnet.cidr);
@@ -834,12 +830,41 @@
         function applySelectionToBars() {
             const bars = vpcBarElement.querySelectorAll('.subnetBar');
             bars.forEach(bar => {
-                if (bar.dataset.cidr === selectedSubnetCidr) {
-                    bar.classList.add('selected');
-                } else {
-                    bar.classList.remove('selected');
-                }
+                bar.classList.toggle('selected', Number(bar.dataset.subnetIndex) === selectedSubnetIndex);
             });
+        }
+
+        function getOverlapPickerHtml(subnetIndex) {
+            const bars = vpcBarElement.querySelectorAll('.subnetBar');
+            const selectedRect = bars[subnetIndex].getBoundingClientRect();
+            const options = [];
+            bars.forEach((bar, index) => {
+                const rect = bar.getBoundingClientRect();
+                if (rect.left >= selectedRect.right || rect.right <= selectedRect.left) return;
+                const subnet = currentSubnetRanges[index];
+                options.push(`<option value="${index}"${index === subnetIndex ? ' selected' : ''}>${subnet.originalInput} (line ${subnet.lineIndex + 1})</option>`);
+            });
+            if (options.length < 2) return '';
+            return `<div class="overlapping-subnet-picker"><label for="overlappingSubnet">Overlapping subnet bars</label>`
+                + `<select id="overlappingSubnet">${options.join('')}</select></div>`;
+        }
+
+        function showSubnetDetails(subnetIndex) {
+            const subnet = currentSubnetRanges[subnetIndex];
+            if (!subnet || !ensureCurrentPlan()) return;
+            clearMapSelection();
+            selectedSubnetIndex = subnetIndex;
+            applySelectionToBars();
+            infoArea.className = 'info-panel';
+            infoArea.innerHTML = generateCidrDetailsHtml(subnet, "Subnet") + getOverlapPickerHtml(subnetIndex);
+            attachSubnetActionHandlers(subnet);
+            const picker = infoArea.querySelector('#overlappingSubnet');
+            if (picker) {
+                picker.addEventListener('change', () => {
+                    showSubnetDetails(Number(picker.value));
+                    infoArea.querySelector('#overlappingSubnet')?.focus();
+                });
+            }
         }
 
         function triggerVisualizationProcessing(updateUrl = true) {
@@ -864,13 +889,13 @@
                 if (updateUrl) updateURLFromPlan(null, []);
                 return;
             }
-            const subnetCidrLines = subnetCidrsInput.value.trim().split('\n');
+            const subnetCidrLines = subnetCidrsInput.value.split('\n');
             const subnetsInInputOrder = [];
             const faultyInputs = [];
             let hasInvalidFormat = false;
             let hasOutsideVpc = false;
 
-            for (const line of subnetCidrLines) {
+            for (const [lineIndex, line] of subnetCidrLines.entries()) {
                 const subnetCidrStr = line.trim();
                 if (!subnetCidrStr) continue;
                 const subnetRange = cidrToRange(subnetCidrStr);
@@ -884,6 +909,7 @@
                     faultyInputs.push(subnetCidrStr);
                     continue;
                 }
+                subnetRange.lineIndex = lineIndex;
                 subnetsInInputOrder.push(subnetRange);
             }
             lastFaultyInputs = faultyInputs;
@@ -953,28 +979,27 @@
                 infoArea.classList.add('error');
                 return;
             }
-            infoArea.className = 'info-panel';
-            infoArea.innerHTML = '';
+            const bar = event.target.closest('.subnetBar');
+            if (bar) {
+                showSubnetDetails(Number(bar.dataset.subnetIndex));
+                return;
+            }
 
             const rect = vpcBarElement.getBoundingClientRect();
-            const clickX = event.clientX - rect.left;
-            const clickRatio = clickX / rect.width;
+            const clickX = event.clientX - rect.left - vpcBarElement.clientLeft;
+            const clickRatio = clickX / vpcBarElement.clientWidth;
             const clickedIpOffset = Math.min(currentVpcRange.size - 1, Math.max(0, Math.floor(clickRatio * currentVpcRange.size)));
             const clickedIpLong = currentVpcRange.start + clickedIpOffset;
 
-            for (const subnet of currentSubnetRanges) {
-                if (clickedIpLong >= subnet.start && clickedIpLong <= subnet.end) {
-                    clearPreview();
-                    selectedSubnetCidr = subnet.cidr;
-                    applySelectionToBars();
-                    infoArea.innerHTML = generateCidrDetailsHtml(subnet, "Subnet");
-                    attachSubnetActionHandlers(subnet);
-                    return;
-                }
+            const subnetIndex = currentSubnetRanges.findIndex(subnet => clickedIpLong >= subnet.start && clickedIpLong <= subnet.end);
+            if (subnetIndex !== -1) {
+                showSubnetDetails(subnetIndex);
+                return;
             }
 
-            selectedSubnetCidr = null;
+            clearMapSelection();
             applySelectionToBars();
+            infoArea.className = 'info-panel';
 
             let gapStartLong = currentVpcRange.start;
             let gapEndLong = currentVpcRange.end;
@@ -997,7 +1022,6 @@
             gapEndLong = rightSubnetStart - 1;
 
             if (gapStartLong > gapEndLong || clickedIpLong < gapStartLong || clickedIpLong > gapEndLong) {
-                clearPreview();
                 infoArea.innerHTML = `<strong>Selected IP: ${longToIp(clickedIpLong)}</strong><br>No valid empty space identified for this click.<br>Determined Gap: [${longToIp(gapStartLong)}-${longToIp(gapEndLong)}]`;
                 return;
             }
@@ -1017,8 +1041,6 @@
                 }
                 attachFitFormHandlers();
             } else {
-                clearPreview();
-                lastClickedGap = null;
                 infoArea.innerHTML = `<strong>Selected IP: ${longToIp(clickedIpLong)}</strong><br>No suitable CIDR found for the empty space [${longToIp(gapStartLong)} - ${longToIp(gapEndLong)}] containing the click.`;
             }
         });
@@ -1054,7 +1076,7 @@
             const halveBtn = infoArea.querySelector('.split-half-btn');
             if (halveBtn) {
                 halveBtn.addEventListener('click', () => {
-                    handleSplitSubnet(subnet.cidr, subnet.prefix + 1);
+                    handleSplitSubnet(subnet, subnet.prefix + 1);
                 });
             }
 
@@ -1068,7 +1090,7 @@
             const removeBtn = infoArea.querySelector('.remove-subnet-btn');
             if (removeBtn) {
                 removeBtn.addEventListener('click', () => {
-                    handleRemoveSubnet(subnet.cidr);
+                    replaceSubnet(subnet, []);
                 });
             }
         }
@@ -1089,7 +1111,7 @@
             const cancelBtn = infoArea.querySelector('.split-cancel-btn');
             const apply = () => {
                 if (input.reportValidity()) {
-                    handleSplitSubnet(subnet.cidr, input.valueAsNumber);
+                    handleSplitSubnet(subnet, input.valueAsNumber);
                 }
             };
             applyBtn.addEventListener('click', apply);
@@ -1100,31 +1122,21 @@
                 }
             });
             cancelBtn.addEventListener('click', () => {
-                infoArea.innerHTML = generateCidrDetailsHtml(subnet, "Subnet");
-                attachSubnetActionHandlers(subnet);
+                showSubnetDetails(selectedSubnetIndex);
             });
             input.focus();
             input.select();
         }
 
-        function handleSplitSubnet(cidr, targetPrefix) {
-            if (!ensureCurrentPlan()) return;
-            const idx = findSubnetLineIndex(cidr);
-            if (idx < 0) return;
-            const newCidrs = splitSubnet(cidrToRange(cidr), targetPrefix);
-            if (!newCidrs) return;
-            const lines = subnetCidrsInput.value.split('\n');
-            lines.splice(idx, 1, ...newCidrs);
-            subnetCidrsInput.value = lines.join('\n').replace(/\n+$/, '');
-            triggerVisualizationProcessing();
+        function handleSplitSubnet(subnet, targetPrefix) {
+            const newCidrs = splitSubnet(subnet, targetPrefix);
+            if (newCidrs) replaceSubnet(subnet, newCidrs);
         }
 
-        function handleRemoveSubnet(cidr) {
-            if (!ensureCurrentPlan()) return;
-            const idx = findSubnetLineIndex(cidr);
-            if (idx < 0) return;
+        function replaceSubnet(subnet, replacements) {
+            if (!ensureCurrentPlan() || !currentSubnetRanges.includes(subnet)) return;
             const lines = subnetCidrsInput.value.split('\n');
-            lines.splice(idx, 1);
+            lines.splice(subnet.lineIndex, 1, ...replacements);
             subnetCidrsInput.value = lines.join('\n').replace(/\n+$/, '');
             triggerVisualizationProcessing();
         }
