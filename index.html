@@ -312,15 +312,21 @@
         .fit-subnets-form {
             display: flex;
             flex-wrap: wrap;
-            align-items: center;
+            align-items: end;
             gap: 8px;
             margin-top: 10px;
             font-size: 0.9em;
         }
 
-        .split-target-form label,
-        .fit-subnets-form label {
-            display: inline;
+        .subnet-number-field {
+            display: grid;
+            grid-template-columns: max-content max-content;
+            align-items: center;
+            gap: 4px 6px;
+        }
+
+        .subnet-number-field label {
+            grid-column: 1 / -1;
             font-size: 0.85em;
             color: #64748b;
             text-transform: none;
@@ -328,8 +334,7 @@
             margin: 0;
         }
 
-        .split-target-form input[type="number"],
-        .fit-subnets-form input[type="number"] {
+        .subnet-number-field input {
             width: 70px;
             padding: 4px 6px;
             font-size: 13px;
@@ -339,13 +344,27 @@
             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         }
 
-        .fit-subnets-status {
-            margin-top: 6px;
+        .subnet-number-field input[aria-invalid="true"] {
+            border-color: #dc2626;
+        }
+
+        .split-target-form button:disabled,
+        .fit-subnets-form button:disabled {
+            opacity: 0.55;
+            cursor: not-allowed;
+        }
+
+        .subnet-number-hint,
+        .subnet-form-status {
             font-size: 0.85em;
             color: #64748b;
         }
 
-        .fit-subnets-status.error {
+        .subnet-form-status:not(:empty) {
+            margin-top: 6px;
+        }
+
+        .subnet-form-status.error {
             color: #dc2626;
         }
 
@@ -1095,26 +1114,50 @@
             }
         }
 
+        function buildSubnetNumberFieldHtml(id, label, min, max, value) {
+            const range = min === max ? `${min} only` : `${min} to ${max}`;
+            return `<div class="subnet-number-field">`
+                + `<label for="${id}">${label}</label>`
+                + `<input type="number" id="${id}" min="${min}" max="${max}" step="1" value="${value}" aria-describedby="${id}Range" required>`
+                + `<span id="${id}Range" class="subnet-number-hint">${range}</span></div>`;
+        }
+
+        function getSubnetNumberFieldError(input, label) {
+            const valid = input.validity.valid && Number.isInteger(input.valueAsNumber);
+            input.setAttribute('aria-invalid', String(!valid));
+            if (valid) return '';
+            if (input.min === input.max) return `${label} must be ${input.min}.`;
+            return `${label} must be a whole number from ${input.min} to ${input.max}.`;
+        }
+
         function showSplitTargetForm(subnet) {
             const actionsDiv = infoArea.querySelector('.subnet-actions');
             if (!actionsDiv) return;
             const maxPrefix = getMaxSplitPrefix(subnet.prefix);
-            const defaultPrefix = Math.min(32, subnet.prefix + 2);
+            const defaultPrefix = Math.min(maxPrefix, subnet.prefix + 2);
             actionsDiv.outerHTML = `<div class="split-target-form">`
-                + `<label for="splitTargetPrefix">Split into /</label>`
-                + `<input type="number" id="splitTargetPrefix" min="${subnet.prefix + 1}" max="${maxPrefix}" value="${defaultPrefix}" required>`
+                + buildSubnetNumberFieldHtml('splitTargetPrefix', 'Target prefix (/)', subnet.prefix + 1, maxPrefix, defaultPrefix)
                 + `<button class="subnet-action-btn split-apply-btn">Apply</button>`
                 + `<button class="subnet-action-btn split-cancel-btn">Cancel</button>`
-                + `</div>`;
+                + `</div><div class="subnet-form-status split-target-status" role="status"></div>`;
             const input = infoArea.querySelector('#splitTargetPrefix');
             const applyBtn = infoArea.querySelector('.split-apply-btn');
             const cancelBtn = infoArea.querySelector('.split-cancel-btn');
+            const statusEl = infoArea.querySelector('.split-target-status');
+            const update = () => {
+                const error = getSubnetNumberFieldError(input, 'Target prefix');
+                statusEl.textContent = error;
+                statusEl.classList.toggle('error', Boolean(error));
+                applyBtn.disabled = Boolean(error);
+            };
             const apply = () => {
-                if (input.reportValidity()) {
+                update();
+                if (!applyBtn.disabled) {
                     handleSplitSubnet(subnet, input.valueAsNumber);
                 }
             };
             applyBtn.addEventListener('click', apply);
+            input.addEventListener('input', update);
             input.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {
                     e.preventDefault();
@@ -1124,6 +1167,7 @@
             cancelBtn.addEventListener('click', () => {
                 showSubnetDetails(selectedSubnetIndex);
             });
+            update();
             input.focus();
             input.select();
         }
@@ -1144,13 +1188,11 @@
         function buildFitFormHtml(suggestedPrefix) {
             const defaultPrefix = Math.min(32, Math.max(0, suggestedPrefix + 2));
             return `<div class="fit-subnets-form">`
-                + `<label for="fitCount">Fit</label>`
-                + `<input type="number" id="fitCount" min="1" max="${maxGeneratedSubnets}" value="4">`
-                + `<label for="fitPrefix">subnets of /</label>`
-                + `<input type="number" id="fitPrefix" min="0" max="32" value="${defaultPrefix}">`
+                + buildSubnetNumberFieldHtml('fitCount', 'Subnet count', 1, maxGeneratedSubnets, 4)
+                + buildSubnetNumberFieldHtml('fitPrefix', 'Prefix length (/)', 0, 32, defaultPrefix)
                 + `<button class="subnet-action-btn fit-apply-btn">Fit</button>`
                 + `</div>`
-                + `<div class="fit-subnets-status"></div>`;
+                + `<div class="subnet-form-status fit-subnets-status" role="status"></div>`;
         }
 
         function attachFitFormHandlers() {
@@ -1168,8 +1210,12 @@
                 }
                 const count = countInput.valueAsNumber;
                 const prefix = prefixInput.valueAsNumber;
-                if (!Number.isInteger(count) || count < 1 || count > maxGeneratedSubnets || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
-                    statusEl.textContent = `Enter a whole-number count from 1 to ${maxGeneratedSubnets} and a whole-number prefix from 0 to 32.`;
+                const errors = [
+                    getSubnetNumberFieldError(countInput, 'Subnet count'),
+                    getSubnetNumberFieldError(prefixInput, 'Prefix length')
+                ].filter(Boolean);
+                if (errors.length > 0) {
+                    statusEl.textContent = errors.join(' ');
                     statusEl.classList.add('error');
                     applyBtn.disabled = true;
                     return;
@@ -1189,7 +1235,10 @@
             countInput.addEventListener('input', update);
             prefixInput.addEventListener('input', update);
             applyBtn.addEventListener('click', () => {
-                handleFitSubnets(countInput.valueAsNumber, prefixInput.valueAsNumber);
+                update();
+                if (!applyBtn.disabled) {
+                    handleFitSubnets(countInput.valueAsNumber, prefixInput.valueAsNumber);
+                }
             });
             update();
         }
