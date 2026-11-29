@@ -348,6 +348,10 @@
             font-weight: bold;
         }
 
+        .allocation-info .warning {
+            margin-top: 10px;
+        }
+
         .cidr-nav-link {
             color: #2563eb;
             text-decoration: underline;
@@ -697,13 +701,18 @@
             return `${addButtonHtml}<strong class="details-title">${type} Details (${label})</strong><dl>${rowsHtml}</dl>${actionsHtml}`;
         }
 
-        function getVpcAllocationHtml() {
+        function getVpcAllocationHtml(overlapMessages) {
             if (!currentVpcRange || currentVpcRange.size === 0) return "";
 
             let totalAllocatedSize = 0;
-            currentSubnetRanges.forEach(subnet => totalAllocatedSize += subnet.size);
+            let furthestEnd = currentVpcRange.start - 1;
+            for (const subnet of currentSubnetRanges) {
+                const firstUncounted = Math.max(subnet.start, furthestEnd + 1);
+                totalAllocatedSize += Math.max(0, subnet.end - firstUncounted + 1);
+                furthestEnd = Math.max(furthestEnd, subnet.end);
+            }
 
-            const freeSize = Math.max(0, currentVpcRange.size - totalAllocatedSize);
+            const freeSize = currentVpcRange.size - totalAllocatedSize;
             const allocatedPct = (totalAllocatedSize / currentVpcRange.size) * 100;
             const freePct = (freeSize / currentVpcRange.size) * 100;
 
@@ -711,12 +720,15 @@
                 + `<strong class="details-title">VPC Allocation Status</strong>`
                 + `<dl>`
                 + `<dt>Total IPs in VPC</dt><dd>${currentVpcRange.size.toLocaleString()}</dd>`
-                + `<dt>Approx. Allocated</dt><dd>${totalAllocatedSize.toLocaleString()} (${allocatedPct.toFixed(2)}%)</dd>`
-                + `<dt>Approx. Free</dt><dd>${freeSize.toLocaleString()} (${freePct.toFixed(2)}%)</dd>`
+                + `<dt>Allocated IPs</dt><dd>${totalAllocatedSize.toLocaleString()} (${allocatedPct.toFixed(2)}%)</dd>`
+                + `<dt>Free IPs</dt><dd>${freeSize.toLocaleString()} (${freePct.toFixed(2)}%)</dd>`
                 + `</dl>`;
 
-            if (totalAllocatedSize >= currentVpcRange.size) {
-                html += `<div class="allocation-full">VPC space is fully (or over) allocated by defined subnets.</div>`;
+            if (freeSize === 0) {
+                html += `<div class="allocation-full">All VPC addresses are allocated.</div>`;
+            }
+            if (overlapMessages.length > 0) {
+                html += `<div class="warning">${overlapMessages.join('<br>')}</div>`;
             }
             html += `</div>`;
             return html;
@@ -839,10 +851,6 @@
             if (hasOutsideVpc) subnetErrors.push('Subnet outside VPC range.');
             currentSubnetRanges.sort((a, b) => a.start - b.start);
 
-            vpcInfoAreaElement.innerHTML = generateCidrDetailsHtml(currentVpcRange, "VPC") + "\n" + getVpcAllocationHtml();
-            vpcBarElement.title = `VPC: ${currentVpcRange.cidr} (Size: ${currentVpcRange.size.toLocaleString()} IPs)`;
-
-
             const overlapMessages = [];
             for (let i = 0; i < currentSubnetRanges.length; i++) {
                 for (let j = i + 1; j < currentSubnetRanges.length; j++) {
@@ -850,6 +858,8 @@
                     overlapMessages.push(`Warning: Subnets ${currentSubnetRanges[i].cidr} and ${currentSubnetRanges[j].cidr} overlap.`);
                 }
             }
+            vpcInfoAreaElement.innerHTML = generateCidrDetailsHtml(currentVpcRange, "VPC") + "\n" + getVpcAllocationHtml(overlapMessages);
+            vpcBarElement.title = `VPC: ${currentVpcRange.cidr} (Size: ${currentVpcRange.size.toLocaleString()} IPs)`;
             renderSubnets();
 
             const mainInfoMessage = 'Visualization updated. Click on empty space for suggestions or a subnet for its details.';
@@ -861,13 +871,10 @@
                 }
                 sections.push(errorSection);
             }
-            if (overlapMessages.length > 0) sections.push(overlapMessages.join('<br>'));
             sections.push(mainInfoMessage);
             infoArea.innerHTML = sections.join('<hr>');
             if (subnetErrors.length > 0) {
                 infoArea.classList.add('error');
-            } else if (overlapMessages.length > 0) {
-                infoArea.classList.add('warning');
             }
             const cleanupLink = infoArea.querySelector('.cleanup-link');
             if (cleanupLink) {
