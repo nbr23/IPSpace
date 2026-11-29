@@ -819,7 +819,19 @@
             return `${addButtonHtml}<strong class="details-title">${type} Details (${label})</strong><dl>${rowsHtml}</dl>${actionsHtml}`;
         }
 
-        function getVpcAllocationHtml(overlapMessages) {
+        function formatOverlapLines(group) {
+            const lines = group.map(subnet => subnet.lineIndex + 1).sort((a, b) => a - b);
+            const spans = [];
+            for (let i = 0; i < lines.length; i++) {
+                const first = lines[i];
+                while (lines[i + 1] === lines[i] + 1) i++;
+                const last = lines[i];
+                spans.push(first === last ? String(first) : `${first}–${last}`);
+            }
+            return spans.join(', ');
+        }
+
+        function getVpcAllocationHtml(overlapGroups) {
             if (!currentVpcRange || currentVpcRange.size === 0) return "";
 
             const freeSize = ranges.reduce((sum, range) => sum + (range.largest ? range.size : 0), 0);
@@ -838,8 +850,8 @@
             if (freeSize === 0) {
                 html += `<div class="allocation-full">All VPC addresses are allocated.</div>`;
             }
-            if (overlapMessages.length > 0) {
-                html += `<div class="warning">${overlapMessages.join('<br>')}</div>`;
+            for (const group of overlapGroups) {
+                html += `<div class="warning">Overlapping subnets on lines ${formatOverlapLines(group)}.</div>`;
             }
             html += `</div>`;
             return html;
@@ -931,21 +943,31 @@
             }
         }
 
-        function getPlanRanges(vpc, sortedSubnets) {
+        function getPlanCoverage(vpc, sortedSubnets) {
             const result = [];
+            const overlapGroups = [];
             let cursor = vpc.start;
+            let groupStart = 0;
+            function finishGroup(end) {
+                if (end - groupStart > 1) overlapGroups.push(sortedSubnets.slice(groupStart, end));
+                groupStart = end;
+            }
             function addGap(end) {
                 if (cursor <= end) {
                     result.push({ start: cursor, end, size: end - cursor + 1, largest: largestGapSubnet(cursor, end) });
                 }
             }
-            for (const subnet of sortedSubnets) {
-                addGap(subnet.start - 1);
+            for (const [index, subnet] of sortedSubnets.entries()) {
+                if (subnet.start >= cursor) {
+                    finishGroup(index);
+                    addGap(subnet.start - 1);
+                }
                 result.push(subnet);
                 cursor = Math.max(cursor, subnet.end + 1);
             }
+            finishGroup(sortedSubnets.length);
             addGap(vpc.end);
-            return result;
+            return { ranges: result, overlapGroups };
         }
 
         function renderRangeList() {
@@ -992,7 +1014,7 @@
                 const gapLabel = `Free gap ${longToIp(range.start)} – ${longToIp(range.end)}`;
                 const selectedIp = clickedIp === undefined ? '' : ` · Selected IP ${longToIp(clickedIp)}`;
                 infoArea.innerHTML = `<strong>${gapLabel}${selectedIp}</strong><hr>`
-                    + generateCidrDetailsHtml(suggestion, 'Suggested New Subnet') + buildFitFormHtml(suggestion.prefix);
+                    + generateCidrDetailsHtml(suggestion, 'Suggested New Subnet') + buildFitFormHtml(suggestion.prefix, range.size);
                 infoArea.querySelector('.add-subnet-inline-btn').addEventListener('click', () => {
                     if (ensureCurrentPlan() && selectedRange === range) appendSubnets([suggestion.cidr]);
                 });
@@ -1083,17 +1105,11 @@
                 }
             }
             currentSubnetRanges.sort((a, b) => a.start - b.start);
-            ranges = getPlanRanges(currentVpcRange, currentSubnetRanges);
+            const coverage = getPlanCoverage(currentVpcRange, currentSubnetRanges);
+            ranges = coverage.ranges;
             renderSubnetErrors();
 
-            const overlapMessages = [];
-            for (let i = 0; i < currentSubnetRanges.length; i++) {
-                for (let j = i + 1; j < currentSubnetRanges.length; j++) {
-                    if (currentSubnetRanges[j].start > currentSubnetRanges[i].end) break;
-                    overlapMessages.push(`Warning: Subnets ${currentSubnetRanges[i].cidr} and ${currentSubnetRanges[j].cidr} overlap.`);
-                }
-            }
-            vpcInfoAreaElement.innerHTML = generateCidrDetailsHtml(currentVpcRange, "VPC") + "\n" + getVpcAllocationHtml(overlapMessages);
+            vpcInfoAreaElement.innerHTML = generateCidrDetailsHtml(currentVpcRange, "VPC") + "\n" + getVpcAllocationHtml(coverage.overlapGroups);
             renderSubnets();
             renderRangeList();
             infoArea.textContent = 'Select a subnet or free gap on the map or in the table.';
@@ -1230,10 +1246,10 @@
             rangeRows.rows[nextRow]?.querySelector('button').focus();
         }
 
-        function buildFitFormHtml(suggestedPrefix) {
+        function buildFitFormHtml(suggestedPrefix, gapSize) {
             const defaultPrefix = Math.min(32, Math.max(0, suggestedPrefix + 2));
             return `<div class="fit-subnets-form">`
-                + buildSubnetNumberFieldHtml('fitCount', 'Subnet count', 1, maxGeneratedSubnets, 4)
+                + buildSubnetNumberFieldHtml('fitCount', 'Subnet count', 1, maxGeneratedSubnets, Math.min(4, gapSize))
                 + buildSubnetNumberFieldHtml('fitPrefix', 'Prefix length (/)', 0, 32, defaultPrefix)
                 + `<button class="subnet-action-btn fit-apply-btn">Fit</button>`
                 + `</div>`
